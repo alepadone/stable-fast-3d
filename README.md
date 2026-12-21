@@ -1,3 +1,81 @@
+# Stable Fast 3D for ComfyUI (Low VRAM / Zero C++ Build)
+
+December 21, 2026.
+
+A lightweight, Windows-friendly fork of [Stability AI's Stable Fast 3D](https://github.com) optimized to run fast and lean on **low-VRAM GPUs (4GB+)**—including older NVIDIA Pascal cards (GTX 10-series)—with **zero Visual Studio or C++ build requirements**.
+
+> **Note:** This port was adapted and optimized with the help of **Gemini**, building upon the original [Stability AI Stable Fast 3D](https://github.com) research and codebase. Full credit goes to the original authors for the SF3D architecture and weights.
+
+## Why This Fork Exists
+
+The official repository requires compiling custom C++/CUDA extensions (`texture_baker`, `uv_unwrapper`, and `pynanoinstantmeshes`), hardcodes `bfloat16` (which crashes on Pascal GPUs like the GTX 1060), uses ~4.8 GB VRAM in `float32`, and relies on legacy preview/save nodes incompatible with modern ComfyUI 3D workflows.
+
+This fork strips away the heavy build dependencies so anyone on ComfyUI Portable (Windows) with a modest GPU can generate textured 3D `.glb` models out of the box.
+
+## Key Changes & Optimizations
+
+* **Zero C++ / Visual Studio Required:**
+  * Replaced the custom C++/CUDA `texture_baker` with a pure-PyTorch barycentric rasterizer (with OpenGL/glTF UV orientation aligned).
+  * Replaced the custom C++ `uv_unwrapper` with single-pass `xatlas` parameterization (installs cleanly via prebuilt Python 3.12 wheels).
+* **Low VRAM Footprint (~2.0 GB in FP16):**
+  * Streams weights directly to GPU in `float16` without holding a persistent CPU RAM copy.
+  * Replaced `bfloat16` autocast with `float16` inference + `float32` mesh/tangent-space math—running cleanly in **~70 seconds end-to-end on a GTX 1060 6GB** alongside background-removal nodes (e.g., BiRefNet).
+* **Native ComfyUI 0.37+ 3D Workflow:**
+  * Removed the legacy base64 Three.js preview/save nodes (`StableFast3DPreview`, `StableFast3DSave`, and `WEB_DIRECTORY`).
+  * Exports `.glb` models wrapped in ComfyUI's native `Types.File3D` (`FILE_3D_GLB`), connecting directly to ComfyUI's built-in **Preview 3D** and **Save 3D** nodes.
+* **Offline Model Selector Dropdown:**
+  * Added a file selector dropdown to **Stable Fast 3D Loader** that reads `.safetensors` checkpoints directly from `ComfyUI/models/sf3d/` without requiring Hugging Face CLI login.
+* **Modern Python 3.12 & `transformers` 5.x+ Ready:**
+  * Removed strict version pins in `requirements.txt` so it will **not** downgrade `numpy`, `transformers`, or `torch`.
+  * Patched vendored `dinov2.py` for compatibility with `transformers` 5.x+ and made `rembg` optional (since ComfyUI handles background removal natively).
+* **Trade-off — Quad Remeshing Removed:**
+  * To avoid C++ compilation (`pynanoinstantmeshes`) and heavy system RAM spikes, **`quad` remeshing is disabled**. `none` and `triangle` remeshing remain available.
+
+## Installation
+
+1. **Download / Clone into `custom_nodes`:**
+   Place this repository folder inside `ComfyUI/custom_nodes/stable-fast-3d`.
+
+2. **Install Dependencies (ComfyUI Windows Portable):**
+   ```cmd
+   ..\..\..\python_embeded\python.exe -m pip install -r stable-fast-3d\requirements.txt
+   ```
+
+3. **Download Model Weights:**
+   * Accept the community license on [stabilityai/stable-fast-3d](https://huggingface.co) and download `model.safetensors` and `config.yaml`.
+   * Place both files inside **`ComfyUI/models/sf3d/`**.
+   * *(Optional — Recommended for 6GB GPUs)*: Convert `model.safetensors` to `fp16` (`~2.0 GB`) to cut disk usage and load time in half:
+     ```cmd
+     ..\..\python_embeded\python.exe -c "from safetensors.torch import load_file, save_file; import torch; sd = load_file('model.safetensors'); save_file({k: v.to(torch.float16) for k, v in sd.items()}, 'sf3d_fp16.safetensors')"
+     ```
+
+## Recommended Workflow & Settings (6GB VRAM / 16GB RAM)
+
+1. **Load Image** ➔ **Remove Background (BiRefNet)** *(outputs `IMAGE` and `MASK`)*
+2. **Stable Fast 3D Loader** *(select your `.safetensors` file from `ComfyUI/models/sf3d/`)* ➔ **Stable Fast 3D Sampler**:
+   * `texture_resolution`: **`1024`**
+   * `remesh`: **`none`**
+   * `foreground_ratio`: **`0.85`**
+3. **Stable Fast 3D Sampler (`model_3d`)** ➔ ComfyUI native **Preview 3D** / **Save 3D**
+
+<img width="672" height="824" alt="image" src="https://github.com/user-attachments/assets/216c074c-894a-4df1-97dc-70e5203bfcac" />
+
+## Citation & Credits
+
+Original model and codebase by **Stability AI**:
+```bibtex
+@article{sf3d2024,
+  title={SF3D: Stable Fast 3D Mesh Reconstruction with UV-unwrapping and Illumination Disentanglement},
+  author={Boss, Mark and Huang, Zixuan and Vasishta, Aaryaman and Jampani, Varun},
+  journal={arXiv preprint},
+  year={2024}
+}
+```
+
+---
+
+**Original Documentation (legacy workflow)**
+
 # SF3D: Stable Fast 3D Mesh Reconstruction with UV-unwrapping and Illumination Disentanglement
 
 <a href="https://arxiv.org/abs/2408.00653"><img src="https://img.shields.io/badge/Arxiv-2408.00653-B31B1B.svg"></a> <a href="https://huggingface.co/stabilityai/stable-fast-3d"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Model_Card-Huggingface-orange"></a> <a href="https://huggingface.co/spaces/stabilityai/stable-fast-3d"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Gradio%20Demo-Huggingface-orange"></a>
