@@ -78,9 +78,15 @@ class SF3D(BaseModule):
 
     cfg: Config
 
+
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str, config_name: str, weight_name: str
+        cls,
+        pretrained_model_name_or_path: str,
+        config_name: str,
+        weight_name: str,
+        device: str = "cpu",
+        dtype: torch.dtype | None = None,
     ):
         if os.path.isdir(pretrained_model_name_or_path):
             config_path = os.path.join(pretrained_model_name_or_path, config_name)
@@ -96,8 +102,12 @@ class SF3D(BaseModule):
         cfg = OmegaConf.load(config_path)
         OmegaConf.resolve(cfg)
         model = cls(cfg)
-        load_model(model, weight_path)
+        if dtype is not None:
+            model = model.to(dtype=dtype)
+        # Stream weights directly onto the target device (e.g. "cuda") without a CPU RAM copy
+        load_model(model, weight_path, device=str(device))
         return model
+
 
     @property
     def device(self):
@@ -161,10 +171,12 @@ class SF3D(BaseModule):
             )
 
             values = self.query_triplane(grid_vertices, triplane)
+            # Cast query values to match float16 decoder weights, then cast outputs back to float32
+            values = values.to(dtype=next(self.decoder.parameters()).dtype)
             decoded = self.decoder(values, include=["vertex_offset", "density"])
-            sdf = decoded["density"] - self.cfg.isosurface_threshold
+            sdf = decoded["density"].float() - self.cfg.isosurface_threshold
 
-            deform = decoded["vertex_offset"].squeeze(0)
+            deform = decoded["vertex_offset"].squeeze(0).float()
 
             mesh: Mesh = self.isosurface_helper(
                 sdf.view(-1, 1), deform.view(-1, 3) if deform is not None else None
@@ -379,9 +391,14 @@ class SF3D(BaseModule):
                     gb_pos = pos_bake[bake_mask]
 
                     tri_query = self.query_triplane(gb_pos, scene_codes[i])[0]
-                    decoded = self.decoder(
-                        tri_query, exclude=["density", "vertex_offset"]
-                    )
+                    # Cast query values to match float16 decoder weights, then cast decoded textures back to float32
+                    tri_query = tri_query.to(dtype=next(self.decoder.parameters()).dtype)
+                    decoded = {
+                        k: v.float()
+                        for k, v in self.decoder(
+                            tri_query, exclude=["density", "vertex_offset"]
+                        ).items()
+                    }
 
                     nrm = self.baker.interpolate(
                         mesh.v_nrm,
