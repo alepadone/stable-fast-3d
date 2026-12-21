@@ -1,8 +1,15 @@
+from comfy_api.latest import Types
+
 import base64
 import logging
 import os
 import sys
 from contextlib import nullcontext
+
+_root = os.path.dirname(__file__)
+for _path in (_root, os.path.join(_root, "uv_unwrapper"), os.path.join(_root, "texture_baker")):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import comfy.model_management
 import folder_paths
@@ -12,12 +19,17 @@ import trimesh
 from PIL import Image
 from trimesh.exchange import gltf
 
-sys.path.append(os.path.dirname(__file__))
 from sf3d.system import SF3D
 from sf3d.utils import resize_foreground
 
 SF3D_CATEGORY = "StableFast3D"
 SF3D_MODEL_NAME = "stabilityai/stable-fast-3d"
+
+
+# Register ComfyUI/models/sf3d directory for the model dropdown
+_sf3d_models_dir = os.path.join(folder_paths.models_dir, "sf3d")
+os.makedirs(_sf3d_models_dir, exist_ok=True)
+folder_paths.add_model_folder_path("sf3d", _sf3d_models_dir)
 
 
 class StableFast3DLoader:
@@ -28,18 +40,40 @@ class StableFast3DLoader:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {}}
+        files = folder_paths.get_filename_list("sf3d")
+        if not files:
+            files = ["model.safetensors"]
+        return {
+            "required": {
+                "model_name": (files,),
+            }
+        }
 
-    def load(self):
+
+    def load(self, model_name):
         device = comfy.model_management.get_torch_device()
-        model = SF3D.from_pretrained(
-            SF3D_MODEL_NAME,
-            config_name="config.yaml",
-            weight_name="model.safetensors",
-        )
-        model.to(device)
-        model.eval()
+        model_path = folder_paths.get_full_path("sf3d", model_name)
 
+        if model_path and os.path.exists(model_path):
+            model_dir = os.path.dirname(model_path)
+            weight_file = os.path.basename(model_path)
+            model = SF3D.from_pretrained(
+                model_dir,
+                config_name="config.yaml",
+                weight_name=weight_file,
+                device=device,
+                dtype=torch.float16,
+            )
+        else:
+            model = SF3D.from_pretrained(
+                SF3D_MODEL_NAME,
+                config_name="config.yaml",
+                weight_name=model_name,
+                device=device,
+                dtype=torch.float16,
+            )
+
+        model.eval()
         return (model,)
 
 
@@ -66,8 +100,8 @@ class StableFast3DPreview:
 class StableFast3DSampler:
     CATEGORY = SF3D_CATEGORY
     FUNCTION = "predict"
-    RETURN_NAMES = ("mesh",)
-    RETURN_TYPES = ("MESH",)
+    RETURN_NAMES = ("model_3d",)
+    RETURN_TYPES = ("FILE_3D_GLB",)
 
     @classmethod
     def INPUT_TYPES(s):
@@ -86,7 +120,7 @@ class StableFast3DSampler:
             },
             "optional": {
                 "mask": ("MASK",),
-                "remesh": (["none", "triangle", "quad"],),
+                "remesh": (["none", "triangle"],),
                 "vertex_count": (
                     "INT",
                     {"default": -1, "min": -1, "max": 20000, "step": 1},
@@ -98,9 +132,9 @@ class StableFast3DSampler:
         s,
         model,
         image,
-        mask,
         foreground_ratio,
         texture_resolution,
+        mask=None,
         remesh="none",
         vertex_count=-1,
     ):
@@ -115,7 +149,6 @@ class StableFast3DSampler:
         )
 
         if mask is not None:
-            print("Using Mask")
             mask_np = np.clip(255.0 * mask[0].detach().cpu().numpy(), 0, 255).astype(
                 np.uint8
             )
@@ -123,15 +156,22 @@ class StableFast3DSampler:
             pil_image.putalpha(mask_pil)
         else:
             if image.shape[3] != 4:
-                print("No mask or alpha channel detected, Converting to RGBA")
                 pil_image = pil_image.convert("RGBA")
 
         pil_image = resize_foreground(pil_image, foreground_ratio)
-        print(remesh)
+
+
+        # Move model to GPU in float16 (~2.4 GB VRAM) so it fits alongside BiRefNet in 6GB VRAM
+        device = comfy.model_management.get_torch_device()
+        model.to(device=device, dtype=torch.float16)
+
         with torch.no_grad():
-            with torch.autocast(
-                device_type="cuda", dtype=torch.bfloat16
-            ) if "cuda" in comfy.model_management.get_torch_device().type else nullcontext():
+            # Use float16 autocast (supported on Pascal GTX 1060, unlike bfloat16)
+            with (
+                torch.autocast(device_type="cuda", dtype=torch.float16)
+                if "cuda" in device.type
+                else nullcontext()
+            ):
                 mesh, glob_dict = model.run_image(
                     pil_image,
                     bake_resolution=texture_resolution,
@@ -139,10 +179,23 @@ class StableFast3DSampler:
                     vertex_count=vertex_count,
                 )
 
+
         if mesh.vertices.shape[0] == 0:
             raise ValueError("No subject detected in the image")
 
-        return ([mesh],)
+        # Export GLB to temp folder for native ComfyUI 0.37.1 Preview 3D / Save 3D nodes
+        temp_dir = folder_paths.get_temp_directory()
+        os.makedirs(temp_dir, exist_ok=True)
+        glb_filename = f"sf3d_{os.urandom(4).hex()}.glb"
+        glb_path = os.path.join(temp_dir, glb_filename)
+        scene = trimesh.Scene(mesh)
+        glb_data = gltf.export_glb(scene, include_normals=True)
+        with open(glb_path, "wb") as f:
+            f.write(glb_data)
+
+        # Wrap the exported GLB path in ComfyUI's native Types.File3D object so both
+        # Preview 3D and Save 3D nodes work without type errors.
+        return (Types.File3D(glb_path),)
 
 
 class StableFast3DSave:
@@ -182,20 +235,16 @@ class StableFast3DSave:
         return {"ui": {"glbs": glbs}}
 
 
+# Legacy preview/save nodes (StableFast3DPreview, StableFast3DSave) and WEB_DIRECTORY
+# were removed in favor of ComfyUI 0.37.1+ native Preview 3D and Save 3D Model nodes.
 NODE_DISPLAY_NAME_MAPPINGS = {
     "StableFast3DLoader": "Stable Fast 3D Loader",
-    "StableFast3DPreview": "Stable Fast 3D Preview",
     "StableFast3DSampler": "Stable Fast 3D Sampler",
-    "StableFast3DSave": "Stable Fast 3D Save",
 }
 
 NODE_CLASS_MAPPINGS = {
     "StableFast3DLoader": StableFast3DLoader,
-    "StableFast3DPreview": StableFast3DPreview,
     "StableFast3DSampler": StableFast3DSampler,
-    "StableFast3DSave": StableFast3DSave,
 }
 
-WEB_DIRECTORY = "./comfyui"
-
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
