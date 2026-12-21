@@ -33,10 +33,27 @@ from transformers.modeling_outputs import (
 )
 from transformers.modeling_utils import PreTrainedModel
 from transformers.models.dinov2.configuration_dinov2 import Dinov2Config
-from transformers.pytorch_utils import (
-    find_pruneable_heads_and_indices,
-    prune_linear_layer,
-)
+
+# Compatibility fix: transformers 5.x+ removed find_pruneable_heads_and_indices
+# from transformers.pytorch_utils; define the legacy helper locally if missing.
+try:
+    from transformers.pytorch_utils import (
+        find_pruneable_heads_and_indices,
+        prune_linear_layer,
+    )
+except ImportError:
+    from transformers.pytorch_utils import prune_linear_layer
+
+    def find_pruneable_heads_and_indices(heads, n_heads, head_size, already_pruned_heads):
+        mask = torch.ones(n_heads, head_size)
+        heads = set(heads) - already_pruned_heads
+        for head in heads:
+            head = head - sum(1 if h < head else 0 for h in already_pruned_heads)
+            mask[head] = 0
+        mask = mask.view(-1).contiguous().eq(1)
+        index = torch.arange(len(mask))[mask].long()
+        return heads, index
+
 from transformers.utils import (
     add_code_sample_docstrings,
     add_start_docstrings,
@@ -808,7 +825,13 @@ class Dinov2Model(Dinov2PreTrainedModel):
         # attention_probs has shape bsz x n_heads x N x N
         # input head_mask has shape [num_heads] or [num_hidden_layers x num_heads]
         # and head_mask is converted to shape [num_hidden_layers x batch x num_heads x seq_length x seq_length]
-        head_mask = self.get_head_mask(head_mask, self.config.num_hidden_layers)
+
+        # Compatibility fix: transformers 5.x+ removed PreTrainedModel.get_head_mask;
+        # default to [None] * num_hidden_layers when head_mask is not provided.
+        if hasattr(self, "get_head_mask"):
+            head_mask = self.get_head_mask(head_mask, self.config.num_hidden_layers)
+        else:
+            head_mask = [None] * self.config.num_hidden_layers
 
         embedding_output = self.embeddings(
             pixel_values, bool_masked_pos=bool_masked_pos
