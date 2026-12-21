@@ -5,7 +5,13 @@ from typing import Any, Dict, Optional
 
 import gpytoolbox
 import numpy as np
-import pynanoinstantmeshes
+
+# Optional dependency: only used for 'quad' remeshing (disabled when not installed)
+try:
+    import pynanoinstantmeshes
+except ImportError:
+    pynanoinstantmeshes = None
+
 import torch
 import torch.nn.functional as F
 import trimesh
