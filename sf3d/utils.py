@@ -2,7 +2,13 @@ import os
 from typing import Any, Union
 
 import numpy as np
-import rembg
+
+# Optional dependency: background removal is handled by ComfyUI nodes instead of rembg
+try:
+    import rembg
+except ImportError:
+    rembg = None
+
 import torch
 import torchvision.transforms.functional as torchvision_F
 from PIL import Image
